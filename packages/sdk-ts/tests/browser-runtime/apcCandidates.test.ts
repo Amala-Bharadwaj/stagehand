@@ -78,6 +78,13 @@ describe("scoped APC candidates in Chrome", () => {
         return childPage;
       },
       "/text": "<!doctype html><p>Nothing to press</p>",
+      "/siblings": (request) => {
+        const count = Number(new URL(request.url!, fixture.url).searchParams.get("count"));
+        return `<!doctype html><button id="main-button" onclick="document.body.dataset.clicked='main'">Main action</button>${Array.from(
+          { length: count },
+          (_, index) => `<iframe id="frame-${index}" src="${url("/child")}"></iframe>`,
+        ).join("")}`;
+      },
       "/shadows": shadowPage,
       "/nested": () =>
         `${childPage}<iframe id="inner-frame" src="${url("/child", "grandchild.test")}"></iframe>`,
@@ -144,7 +151,11 @@ describe("scoped APC candidates in Chrome", () => {
 
   const documentScope = (frameId = page.mainFrameId()): ApcScope => ({ type: "document", frameId });
   const elementScope = (target: ElementChainTarget): ApcScope => ({ type: "element", target });
-  const frameScope = (target: ElementChainTarget): ApcScope => ({ type: "frame", target });
+  const frameScope = ({ isFrame: _, contentFrameId, ...target }: ElementChainTarget): ApcScope => ({
+    type: "frame",
+    target,
+    frameId: contentFrameId!,
+  });
   const query = (scopes: ApcScope[], operation: ApcLocatorOperation = "click") =>
     runWithProgress({ name: "query APC candidates", timeout: 10_000 }, (progress) =>
       queryAnnotatedPageContentCandidates(page, { scopes, operation }, progress),
@@ -701,6 +712,57 @@ describe("scoped APC candidates in Chrome", () => {
       expect(choose).toHaveBeenCalledTimes(2);
     });
 
+    const childUrl = (path: string, hostname?: string) => {
+      const value = new URL(path, fixture.url);
+      if (hostname) value.hostname = hostname;
+      return value.href;
+    };
+
+    describe("frame lookups on a page with many iframes", () => {
+      const open = (count: number) =>
+        page.goto(new URL(`/siblings?count=${count}`, fixture.url).href, { waitUntil: "load" });
+      const ownerLookups = () => {
+        const send = vi.spyOn(page.mainSession, "send");
+        return () => send.mock.calls.filter(([method]) => method === "DOM.getFrameOwner").length;
+      };
+
+      it("makes none for a prompt on the page", async () => {
+        await open(20);
+        const { sdkPage, choose } = publicPage();
+        const lookups = ownerLookups();
+        await sdkPage.getByPrompt("main action").click({ timeout: 10_000 });
+        expect(await page.evaluate(() => document.body.dataset.clicked)).toBe("main");
+        expect(Object.keys(choose.mock.calls[0]![0].questions)).toEqual(["match"]);
+        expect(lookups()).toBe(0);
+      });
+
+      it("makes the same number for a prompt on one iframe, however many siblings it has", async () => {
+        const counts: number[] = [];
+        for (const siblings of [2, 20]) {
+          await open(siblings);
+          const { sdkPage } = publicPage();
+          const lookups = ownerLookups();
+          await sdkPage.locator("#frame-1").getByPrompt("child action").click({ timeout: 10_000 });
+          counts.push(lookups());
+          vi.restoreAllMocks();
+        }
+        expect(counts).toEqual([1, 1]);
+      });
+
+      it("reads the page once while an unrelated iframe keeps reloading", async () => {
+        await open(3);
+        const { sdkPage, choose } = publicPage();
+        const capture = vi.spyOn(page, "captureAnnotatedPageContent");
+        await page.evaluate((src) => {
+          const frame = document.getElementById("frame-2") as HTMLIFrameElement;
+          setInterval(() => (frame.src = `${src}?${Math.random()}`), 20);
+        }, childUrl("/child"));
+        await sdkPage.locator("#frame-0").getByPrompt("child action").click({ timeout: 10_000 });
+        expect(capture).toHaveBeenCalledOnce();
+        expect(choose).toHaveBeenCalledOnce();
+      });
+    });
+
     describe("a scope on an iframe that is still loading", () => {
       const insert = (src: string) =>
         page.evaluate((url) => {
@@ -709,12 +771,6 @@ describe("scoped APC candidates in Chrome", () => {
           frame.src = url;
           document.body.append(frame);
         }, src);
-      const childUrl = (path: string, hostname?: string) => {
-        const value = new URL(path, fixture.url);
-        if (hostname) value.hostname = hostname;
-        return value.href;
-      };
-
       it.each([
         { name: "a same-origin iframe", path: "/child" },
         { name: "a slow same-origin iframe", path: "/slow-child" },
@@ -740,8 +796,12 @@ describe("scoped APC candidates in Chrome", () => {
 
       it("knows which prefix matches are iframes", async () => {
         await page.goto(new URL("/frames", fixture.url).href, { waitUntil: "load" });
-        expect((await target("#same-a")).isFrame).toBe(true);
-        expect((await target("#main-button")).isFrame).toBeUndefined();
+        const iframe = await target("#same-a");
+        expect(iframe.isFrame).toBe(true);
+        expect(page.registry.getParent(iframe.contentFrameId!)).toBe(page.mainFrameId());
+        const button = await target("#main-button");
+        expect(button.isFrame).toBeUndefined();
+        expect(button.contentFrameId).toBeUndefined();
       });
 
       it("times out when the iframe takes longer than the action allows", async () => {
