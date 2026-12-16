@@ -61,6 +61,14 @@ export const modalPage = `<!doctype html><title>Modal</title>
   <dialog id="dialog"><label>Code<input id="in-dialog" name="code"></label></dialog>
   <script>document.getElementById('dialog').showModal();</script>`;
 
+const longLabel = (subject: string) =>
+  `${subject}, including dimensions, weight, warranty ${"& more ".repeat(40)}`.trim();
+
+export const iconsPage = `<!doctype html><title>Icons</title>
+  <style>.icon::before { content: "i"; }</style>
+  <button id="info" type="button" class="icon" aria-label="${longLabel("Show product details for the wireless keyboard")}"></button>
+  <a id="named" href="/keyboard" title="${longLabel("A wireless keyboard")}">Wireless keyboard</a>`;
+
 export const childPage = `<!doctype html><title>Child candidate</title>
   <button id="child-button" onclick="document.body.dataset.clicked='yes'">Child action</button>`;
 
